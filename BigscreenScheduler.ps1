@@ -52,7 +52,7 @@ $BigscreenDir = Find-Bigscreen
 $PotPlayer    = Find-PotPlayer
 
 # ===== 設定 =====
-$AppVersion   = '1.0.1'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
+$AppVersion   = '1.0.2'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
 $UpdateBase   = 'https://raw.githubusercontent.com/kanoan7643/bigscreen-scheduler/main'
 $Prefix       = 'Bigscreen播片_'
 $AppDir       = Join-Path $env:LOCALAPPDATA 'BigscreenScheduler'
@@ -85,6 +85,11 @@ $OpenText = ''; $CloseText = '休息一下・房間即將重新開啟'
 $PosterFile = Join-Path $PSScriptRoot 'poster.json'
 if (Test-Path -LiteralPath $PosterFile) {
     try { $pj = Get-Content -LiteralPath $PosterFile -Raw -Encoding UTF8 | ConvertFrom-Json; $OpenText = [string]$pj.Open; $CloseText = [string]$pj.Close } catch {}
+}
+# 換片關房倒數秒數：以程式畫面上現在的設定為準（所有排程共用）
+$SettingsFile = Join-Path $PSScriptRoot 'settings.json'
+if (Test-Path -LiteralPath $SettingsFile) {
+    try { $sj = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json; if ([int]$sj.CloseSec -gt 0) { $CloseSec = [int]$sj.CloseSec } } catch {}
 }
 
 # 用螢幕真正的解析度畫（Windows 有縮放 125%/150% 時，倒數字才不會糊）
@@ -176,6 +181,20 @@ function Restart-Bigscreen {
     Start-Sleep -Seconds 3
     Start-Bigscreen
 }
+function Read-State {
+    try { Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { $null }
+}
+# 等上一場（還在倒數或播放的另一個播片程式）結束：同一時間只讓一場在跑
+# 用系統的 Mutex 排隊，上一場的程式結束（或被關掉）就會自動輪到下一場
+function Wait-Previous {
+    $script:Slot = New-Object System.Threading.Mutex($false, 'BigscreenRunnerSlot')
+    try { [void]$script:Slot.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+}
+# 播完：只清掉自己的紀錄（別的場次的不要動）
+function Clear-State {
+    $s = Read-State
+    if ($s -and [int]$s.Pid -eq $PID) { Remove-Item -LiteralPath $StateFile -ErrorAction SilentlyContinue }
+}
 function Save-State([int]$i) {
     @{ Pid = $PID; Videos = $videos; Index = $i; RestartBetween = [bool]$RestartBetween; CloseSec = $CloseSec } |
         ConvertTo-Json | Set-Content -Path $StateFile -Encoding UTF8
@@ -183,7 +202,8 @@ function Save-State([int]$i) {
 
 # ===== 全螢幕倒數畫面 =====
 # $mode：'countdown' 倒數到 $target 開播 $vid；'closing' 先關房倒數到 $target → 重啟 Bigscreen → 再倒數開播
-function Show-Poster([string]$mode, [datetime]$target, [string]$vid, [int]$seek) {
+# $after：重啟後的開房倒數至少倒到這個時間（排好的開演時間）
+function Show-Poster([string]$mode, [datetime]$target, [string]$vid, [int]$seek, [datetime]$after = [datetime]::MinValue) {
     $scr = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
     $poster = New-Object System.Windows.Forms.Form
     $poster.AutoScaleMode = 'None'
@@ -312,6 +332,7 @@ function Show-Poster([string]$mode, [datetime]$target, [string]$vid, [int]$seek)
                     $ready = Restart-Bigscreen
                     $reopen = (Get-Date).AddSeconds($ReopenSec)
                     $st.Target = if ($ready -gt $reopen) { $ready } else { $reopen }
+                    if ($after -gt $st.Target) { $st.Target = $after }
                     $st.Phase = 'countdown'
                     if (-not $st.Collapsed) { Bring-Poster }
                 }
@@ -394,28 +415,39 @@ try {
     # 0. 背景啟動「把 SteamVR 視窗移到螢幕外」的小幫手
     Start-Process (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'hide_steamvr.ps1') + '"')
 
-    # 1. 開 Bigscreen 免頭盔（緊急重開：先全部關掉再開）
-    Save-State 0
-    $bsReadyAt = if ($Restart) { Restart-Bigscreen } else { Start-Bigscreen }
-
-    # 開演時間
+    # 開演時間（先算好，等上一場時跨過午夜也不會算錯）
     $target = Get-Date
     if ($StartTime) {
         $target = (Get-Date).Date + [TimeSpan]::Parse($StartTime)
         if ($target -lt (Get-Date).AddMinutes(-1)) { $target = $target.AddDays(1) }   # 跨午夜
     }
+
+    # 1. 上一場還在播（或倒數中）：等它結束，不切掉正在播的片（緊急重開不用等）
+    if (-not $Restart) { Wait-Previous }
+    Save-State 0
+
+    # 2. 開 Bigscreen 免頭盔
+    #    緊急重開：先全部關掉再開
+    #    打勾開場前重啟、而且 Bigscreen 已經開著：先關房倒數 → 重啟 → 開房倒數
+    $restartFirst = $false
+    if ($Restart) { $bsReadyAt = Restart-Bigscreen }
+    elseif ($RestartBetween -and (Get-Process -Name Bigscreen -ErrorAction SilentlyContinue)) { $restartFirst = $true; $bsReadyAt = Get-Date }
+    else { $bsReadyAt = Start-Bigscreen }
     if ($target -lt $bsReadyAt) { $target = $bsReadyAt }
 
-    # 2. 一部一部播
+    # 3. 一部一部播
     for ($i = 0; $i -lt $videos.Count; $i++) {
         Save-State $i
-        if ($i -eq 0)          { $r = Show-Poster 'countdown' $target $videos[0] $SeekSec }
+        if ($i -eq 0) {
+            if ($restartFirst) { $r = Show-Poster 'closing' ((Get-Date).AddSeconds($CloseSec)) $videos[0] $SeekSec $target }
+            else               { $r = Show-Poster 'countdown' $target $videos[0] $SeekSec }
+        }
         elseif ($RestartBetween) { $r = Show-Poster 'closing' ((Get-Date).AddSeconds($CloseSec)) $videos[$i] 0 }
         else                   { $r = Show-Poster 'countdown' ((Get-Date).AddSeconds(3)) $videos[$i] 0 }   # 換片時短暫蓋住桌面
         if ($r.Abort -or -not $r.Pot) { break }
         if ((Watch-Playback $r.Pot) -eq 'closed') { break }
     }
-    Remove-Item -LiteralPath $StateFile -ErrorAction SilentlyContinue
+    Clear-State
 } finally {
     [W]::RestoreCursors()
 }
@@ -469,6 +501,97 @@ Set-Content -Path (Join-Path $AppDir 'hide_steamvr.ps1') -Value $hiderCode -Enco
 if ($InstallOnly) { return }
 
 $WaitSec = 20   # Bigscreen 剛開時至少等幾秒才播
+
+# ===== 程式圖示（用程式畫，不用另外帶圖檔；更新時也跟著更新）=====
+$IconFile = Join-Path $AppDir 'app.ico'
+function New-IconBitmap([int]$s) {
+    $bmp = New-Object System.Drawing.Bitmap($s, $s)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.SmoothingMode = 'AntiAlias'
+    # 圓角方塊底，紫到藍漸層
+    $m = [float]($s * 0.03); $w = [float]($s - 2 * $m); $r = [float]($s * 0.22)
+    $path = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $path.AddArc($m, $m, $r, $r, 180, 90); $path.AddArc($m + $w - $r, $m, $r, $r, 270, 90)
+    $path.AddArc($m + $w - $r, $m + $w - $r, $r, $r, 0, 90); $path.AddArc($m, $m + $w - $r, $r, $r, 90, 90)
+    $path.CloseFigure()
+    $bg = New-Object System.Drawing.Drawing2D.LinearGradientBrush((New-Object System.Drawing.PointF(0, 0)), (New-Object System.Drawing.PointF($s, $s)),
+          [System.Drawing.Color]::FromArgb(124, 77, 255), [System.Drawing.Color]::FromArgb(30, 136, 229))
+    $g.FillPath($bg, $path)
+    # 白色播放三角形
+    $pts = [System.Drawing.PointF[]]@(
+        (New-Object System.Drawing.PointF(($s * 0.33), ($s * 0.24))),
+        (New-Object System.Drawing.PointF(($s * 0.33), ($s * 0.70))),
+        (New-Object System.Drawing.PointF(($s * 0.70), ($s * 0.47))))
+    $g.FillPolygon([System.Drawing.Brushes]::White, $pts)
+    # 右下角小時鐘（太小的圖示就不畫）
+    if ($s -ge 32) {
+        $cx = $s * 0.72; $cy = $s * 0.72; $cr = $s * 0.21
+        $g.FillEllipse([System.Drawing.Brushes]::White, [float]($cx - $cr), [float]($cy - $cr), [float](2 * $cr), [float](2 * $cr))
+        $dark = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(60, 40, 150), [float]($s * 0.045))
+        $dark.StartCap = 'Round'; $dark.EndCap = 'Round'
+        $g.DrawEllipse($dark, [float]($cx - $cr * 0.78), [float]($cy - $cr * 0.78), [float](1.56 * $cr), [float](1.56 * $cr))
+        $g.DrawLine($dark, [float]$cx, [float]$cy, [float]$cx, [float]($cy - $cr * 0.5))
+        $g.DrawLine($dark, [float]$cx, [float]$cy, [float]($cx + $cr * 0.4), [float]$cy)
+    }
+    $g.Dispose(); $bmp
+}
+# 存成 .ico（裡面放 16/24/32/48/64/256 幾種大小的 PNG）
+function Save-AppIcon([string]$file) {
+    $sizes = 16, 24, 32, 48, 64, 256
+    $pngs = foreach ($s in $sizes) {
+        $b = New-IconBitmap $s; $ms = New-Object IO.MemoryStream
+        $b.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose(); , $ms.ToArray()
+    }
+    $out = New-Object IO.MemoryStream; $bw = New-Object IO.BinaryWriter($out)
+    $bw.Write([uint16]0); $bw.Write([uint16]1); $bw.Write([uint16]$sizes.Count)
+    $offset = 6 + 16 * $sizes.Count
+    for ($i = 0; $i -lt $sizes.Count; $i++) {
+        $d = if ($sizes[$i] -ge 256) { 0 } else { $sizes[$i] }
+        $bw.Write([byte]$d); $bw.Write([byte]$d); $bw.Write([byte]0); $bw.Write([byte]0)
+        $bw.Write([uint16]1); $bw.Write([uint16]32); $bw.Write([uint32]$pngs[$i].Length); $bw.Write([uint32]$offset)
+        $offset += $pngs[$i].Length
+    }
+    foreach ($p in $pngs) { $bw.Write([byte[]]$p) }
+    $bw.Flush(); [IO.File]::WriteAllBytes($file, $out.ToArray())
+}
+try { Save-AppIcon $IconFile } catch { }
+
+# ===== 桌面 / 開始功能表捷徑（有圖示，不用再點 bat）=====
+$ShortcutName = 'Bigscreen 排程播片.lnk'
+$ShortcutAsked = Join-Path $AppDir 'shortcut_asked.txt'
+$ShortcutPaths = @(
+    (Join-Path ([Environment]::GetFolderPath('Desktop')) $ShortcutName),
+    (Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName))
+function Set-AppShortcut([string]$lnk) {
+    $sh = New-Object -ComObject WScript.Shell
+    $sc = $sh.CreateShortcut($lnk)
+    $sc.TargetPath = $PsExe
+    $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+    $sc.WorkingDirectory = $PSScriptRoot
+    $sc.IconLocation = "$IconFile,0"
+    $sc.WindowStyle = 7   # 最小化，避免閃一下黑色視窗
+    $sc.Description = 'Bigscreen 排程播片'
+    $sc.Save()
+}
+# 資料夾搬過位置：已經有的捷徑自動改成新位置
+foreach ($lnk in $ShortcutPaths) {
+    if (Test-Path -LiteralPath $lnk) {
+        try {
+            $cur = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+            if ($cur.Arguments -notlike "*$PSCommandPath*" -or $cur.IconLocation -notlike "$IconFile*") { Set-AppShortcut $lnk }
+        } catch { }
+    }
+}
+function Invoke-ShortcutOffer {
+    if (Test-Path -LiteralPath $ShortcutAsked) { return }
+    if (Test-Path -LiteralPath $ShortcutPaths[0]) { return }
+    Set-Content -LiteralPath $ShortcutAsked -Value 'asked' -Encoding UTF8
+    $ask = [System.Windows.Forms.MessageBox]::Show("要在桌面和開始功能表建立「Bigscreen 排程播片」捷徑嗎？`n（有程式圖示，之後點它打開就好，不用再點 bat）", '建立捷徑', 'YesNo', 'Question')
+    if ($ask -ne 'Yes') { return }
+    try { foreach ($lnk in $ShortcutPaths) { Set-AppShortcut $lnk } } catch {
+        [System.Windows.Forms.MessageBox]::Show("建立捷徑失敗：$($_.Exception.Message)", '建立捷徑') | Out-Null
+    }
+}
 $potNames = 'PotPlayerMini64','PotPlayerMini','PotPlayer64','PotPlayer'
 
 Add-Type @"
@@ -486,8 +609,8 @@ public class PM {
 
 function Get-RunnerArgs([string[]]$videos, [string]$startTime, [int]$lead, [bool]$restartBetween, [int]$closeSec) {
     $a = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Runner`" -Video `"$($videos -join '|')`" -Wait $WaitSec -StartTime `"$startTime`" -Lead $lead"
-    if ($restartBetween) { $a += " -RestartBetween -CloseSec $closeSec" }
-    $a
+    if ($restartBetween) { $a += " -RestartBetween" }
+    $a + " -CloseSec $closeSec"
 }
 
 # ===== 視窗 =====
@@ -499,6 +622,7 @@ $form.StartPosition = 'CenterScreen'
 $form.Font = $font
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
+try { $form.Icon = [System.Drawing.Icon]::FromHandle((New-IconBitmap 64).GetHicon()) } catch { }
 
 function New-Label($text, $x, $y) {
     $l = New-Object System.Windows.Forms.Label
@@ -576,18 +700,25 @@ $btnTest.Location = New-Object System.Drawing.Point(510, 100)
 $btnTest.Size = New-Object System.Drawing.Size(100, 34)
 $form.Controls.Add($btnTest)
 
-# 換片前重啟
-$chkRestart = New-Object System.Windows.Forms.CheckBox
-$chkRestart.Text = '換下一片前重啟 Bigscreen，關房倒數'
-$chkRestart.Location = New-Object System.Drawing.Point(15, 148)
-$chkRestart.AutoSize = $true
-$form.Controls.Add($chkRestart)
+# 換片關房倒數秒數（要不要重啟在下面排程清單打勾）
+New-Label '換片關房倒數' 15 150 | Out-Null
 $numClose = New-Object System.Windows.Forms.NumericUpDown
-$numClose.Location = New-Object System.Drawing.Point(275, 146)
+$numClose.Location = New-Object System.Drawing.Point(115, 146)
 $numClose.Size = New-Object System.Drawing.Size(55, 26)
 $numClose.Minimum = 10; $numClose.Maximum = 600; $numClose.Value = 60
+# 秒數存在 settings.json，所有排程播放時都用這裡的設定
+$SettingsFile = Join-Path $AppDir 'settings.json'
+if (Test-Path -LiteralPath $SettingsFile) {
+    try { $sj = Get-Content -LiteralPath $SettingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ([int]$sj.CloseSec -ge 10 -and [int]$sj.CloseSec -le 600) { $numClose.Value = [int]$sj.CloseSec } } catch {}
+}
+$numClose.Add_ValueChanged({
+    @{ CloseSec = [int]$numClose.Value } | ConvertTo-Json | Set-Content -LiteralPath $SettingsFile -Encoding UTF8
+    foreach ($it in $list.Items) { $it.SubItems[3].Text = Get-RestartText ([bool]$it.SubItems[3].Tag) }
+    $list.Invalidate()
+})
 $form.Controls.Add($numClose)
-New-Label '秒' 335 150 | Out-Null
+New-Label '秒' 175 150 | Out-Null
 
 # 布幕文字
 $PosterFile = Join-Path $AppDir 'poster.json'
@@ -606,16 +737,17 @@ $btnEmergency.BackColor = [System.Drawing.Color]::FromArgb(255, 225, 225)
 $form.Controls.Add($btnEmergency)
 
 # 排程清單
-New-Label '已排程：' 15 195 | Out-Null
+New-Label '已排程：（點「開場前重啟」那格打勾 = 這場開始前先重啟 Bigscreen）' 15 195 | Out-Null
 $list = New-Object System.Windows.Forms.ListView
 $list.Location = New-Object System.Drawing.Point(15, 218)
 $list.Size = New-Object System.Drawing.Size(595, 210)
 $list.View = 'Details'; $list.FullRowSelect = $true; $list.MultiSelect = $true
+$list.OwnerDraw = $true   # 「開場前重啟」那格自己畫勾選框，其他照預設
 [void]$list.Columns.Add('下次開演', 140)
 [void]$list.Columns.Add('提前開房', 75)
 [void]$list.Columns.Add('重複', 50)
-[void]$list.Columns.Add('換片重啟', 70)
-[void]$list.Columns.Add('影片', 255)
+[void]$list.Columns.Add('開場前重啟', 115)
+[void]$list.Columns.Add('影片', 210)
 $form.Controls.Add($list)
 
 $btnDel = New-Object System.Windows.Forms.Button
@@ -636,7 +768,10 @@ $form.Controls.Add($note)
 # ===== 功能 =====
 function Get-Names($paths) { ($paths | ForEach-Object { Split-Path -Leaf $_ }) -join ' → ' }
 
+function Get-RestartText([bool]$on) { if ($on) { "重啟 $([int]$numClose.Value) 秒" } else { '不重啟' } }
+
 function Update-List {
+    $script:Loading = $true
     $list.Items.Clear()
     $tasks = Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like "$Prefix*" }
     foreach ($t in $tasks) {
@@ -645,18 +780,63 @@ function Update-List {
         $argText = $t.Actions[0].Arguments
         $lead = 0
         if ($argText -match '-Lead (\d+)') { $lead = [int]$Matches[1] }
-        $rb = if ($argText -match '-RestartBetween -CloseSec (\d+)') { "$($Matches[1]) 秒" } else { '—' }
+        $rbOn = $argText -match '-RestartBetween'
+        $cs = if ($argText -match '-CloseSec (\d+)') { [int]$Matches[1] } else { 60 }
         $next = if ($info.NextRunTime) { $info.NextRunTime.AddMinutes($lead).ToString('yyyy/MM/dd HH:mm') } else { '（已過期）' }
         $item = New-Object System.Windows.Forms.ListViewItem($next)
         [void]$item.SubItems.Add("$lead 分鐘")
         [void]$item.SubItems.Add($(if ($daily) { '每天' } else { '一次' }))
-        [void]$item.SubItems.Add($rb)
+        [void]$item.SubItems.Add((Get-RestartText $rbOn))
         [void]$item.SubItems.Add((Get-Names ($t.Description -split ' \| ')))
         $item.ToolTipText = $t.Description
         $item.Tag = $t.TaskName
+        $item.SubItems[3].Tag = [bool]$rbOn   # 勾選狀態存在這格
         [void]$list.Items.Add($item)
     }
+    $script:Loading = $false
 }
+
+# 改某個排程要不要開場前重啟（直接改排程本身）
+function Set-ItemRestart($item, [bool]$on) {
+    try {
+        $t = Get-ScheduledTask -TaskName $item.Tag -TaskPath '\' -ErrorAction Stop
+        $a = $t.Actions[0].Arguments -replace ' -RestartBetween', ''
+        if ($a -notmatch '-CloseSec (\d+)') { $a += ' -CloseSec 60' }
+        $cs = [int]([regex]::Match($a, '-CloseSec (\d+)').Groups[1].Value)
+        if ($on) { $a = $a -replace ' -CloseSec', ' -RestartBetween -CloseSec' }
+        Set-ScheduledTask -TaskName $item.Tag -TaskPath '\' -Action (New-ScheduledTaskAction -Execute $PsExe -Argument $a) -ErrorAction Stop | Out-Null
+        $item.SubItems[3].Tag = $on
+        $item.SubItems[3].Text = Get-RestartText $on
+        $list.Invalidate($item.SubItems[3].Bounds)
+    } catch {
+        [System.Windows.Forms.MessageBox]::Show("修改排程失敗：$($_.Exception.Message)", '錯誤') | Out-Null
+        Update-List
+    }
+}
+
+# 畫清單：標題和其他格照預設，「開場前重啟」那格畫勾選框 + 文字
+$list.Add_DrawColumnHeader({ $_.DrawDefault = $true })
+$list.Add_DrawItem({ })
+$list.Add_DrawSubItem({
+    if ($_.ColumnIndex -ne 3) { $_.DrawDefault = $true; return }
+    $g = $_.Graphics; $b = $_.Bounds
+    $sel = $_.Item.Selected
+    $g.FillRectangle($(if ($sel) { [System.Drawing.SystemBrushes]::Highlight } else { [System.Drawing.SystemBrushes]::Window }), $b)
+    $boxState = if ($_.SubItem.Tag) { [System.Windows.Forms.VisualStyles.CheckBoxState]::CheckedNormal } else { [System.Windows.Forms.VisualStyles.CheckBoxState]::UncheckedNormal }
+    $sz = [System.Windows.Forms.CheckBoxRenderer]::GetGlyphSize($g, $boxState)
+    $pt = New-Object System.Drawing.Point(($b.Left + 4), ($b.Top + [int](($b.Height - $sz.Height) / 2)))
+    [System.Windows.Forms.CheckBoxRenderer]::DrawCheckBox($g, $pt, $boxState)
+    $tr = New-Object System.Drawing.Rectangle(($b.Left + $sz.Width + 8), $b.Top, ($b.Width - $sz.Width - 8), $b.Height)
+    $fc = if ($sel) { [System.Drawing.SystemColors]::HighlightText } else { [System.Drawing.SystemColors]::WindowText }
+    [System.Windows.Forms.TextRenderer]::DrawText($g, $_.SubItem.Text, $list.Font, $tr, $fc, [System.Windows.Forms.TextFormatFlags]'VerticalCenter, Left, EndEllipsis')
+})
+# 點「開場前重啟」那格：切換
+$list.Add_MouseClick({
+    $hit = $list.HitTest($_.Location)
+    if ($hit.Item -and $hit.SubItem -and $hit.Item.SubItems.IndexOf($hit.SubItem) -eq 3) {
+        Set-ItemRestart $hit.Item (-not [bool]$hit.SubItem.Tag)
+    }
+})
 
 $btnBrowse.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
@@ -692,7 +872,7 @@ $btnAdd.Add_Click({
     if (-not $daily -and $at -lt (Get-Date).AddSeconds(20)) { $at = (Get-Date).AddSeconds(20) }
     try {
         $trigger = if ($daily) { New-ScheduledTaskTrigger -Daily -At $at } else { New-ScheduledTaskTrigger -Once -At $at }
-        $args2 = Get-RunnerArgs $script:Videos $start.ToString('HH:mm') $lead $chkRestart.Checked ([int]$numClose.Value)
+        $args2 = Get-RunnerArgs $script:Videos $start.ToString('HH:mm') $lead $false ([int]$numClose.Value)
         $action = New-ScheduledTaskAction -Execute $PsExe -Argument $args2
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
@@ -711,7 +891,7 @@ $btnAdd.Add_Click({
 $btnTest.Add_Click({
     if (-not (Test-Videos)) { return }
     $startTime = (Get-Date).AddSeconds($WaitSec).ToString('HH:mm:ss')
-    Start-Process $PsExe -ArgumentList (Get-RunnerArgs $script:Videos $startTime 0 $chkRestart.Checked ([int]$numClose.Value))
+    Start-Process $PsExe -ArgumentList (Get-RunnerArgs $script:Videos $startTime 0 $false ([int]$numClose.Value))
 })
 
 # 緊急重開：關掉 Bigscreen + SteamVR，重開後從剛剛的位置接著播
@@ -721,7 +901,7 @@ $btnEmergency.Add_Click({
     $pot = Get-Process -Name $potNames -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero } | Select-Object -First 1
     $runnerAlive = $s -and (Get-Process -Id $s.Pid -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'powershell' })
 
-    $videos = @(); $rb = $chkRestart.Checked; $cs = [int]$numClose.Value
+    $videos = @(); $rb = $false; $cs = [int]$numClose.Value
     if ($s -and ($runnerAlive -or ($pot -and $pot.MainWindowTitle -like ('*' + (Split-Path -Leaf @($s.Videos)[[int]$s.Index]) + '*')))) {
         $all = @($s.Videos); $videos = @($all[([int]$s.Index)..($all.Count - 1)])
         $rb = [bool]$s.RestartBetween; $cs = [int]$s.CloseSec
@@ -761,7 +941,7 @@ $btnPoster.Add_Click({
     $l1.Location = New-Object System.Drawing.Point(15, 15); $dlg.Controls.Add($l1)
     $t1 = New-Object System.Windows.Forms.TextBox; $t1.Text = $open
     $t1.Location = New-Object System.Drawing.Point(15, 40); $t1.Size = New-Object System.Drawing.Size(430, 26); $dlg.Controls.Add($t1)
-    $l2 = New-Object System.Windows.Forms.Label; $l2.Text = '關房倒數上方的文字（換片重啟時）'; $l2.AutoSize = $true
+    $l2 = New-Object System.Windows.Forms.Label; $l2.Text = '關房倒數上方的文字（開場前重啟時）'; $l2.AutoSize = $true
     $l2.Location = New-Object System.Drawing.Point(15, 80); $dlg.Controls.Add($l2)
     $t2 = New-Object System.Windows.Forms.TextBox; $t2.Text = $close
     $t2.Location = New-Object System.Drawing.Point(15, 105); $t2.Size = New-Object System.Drawing.Size(430, 26); $dlg.Controls.Add($t2)
@@ -853,6 +1033,6 @@ function Invoke-UpdateCheck {
         $form.Close()
     } catch { }   # 沒網路、GitHub 連不上：照常使用
 }
-$form.Add_Shown({ $form.Refresh(); Invoke-UpdateCheck })
+$form.Add_Shown({ $form.Refresh(); Invoke-UpdateCheck; if ($form.Visible) { Invoke-ShortcutOffer } })
 
 [void]$form.ShowDialog()
