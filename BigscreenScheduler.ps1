@@ -52,7 +52,7 @@ $BigscreenDir = Find-Bigscreen
 $PotPlayer    = Find-PotPlayer
 
 # ===== 設定 =====
-$AppVersion   = '1.0.3'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
+$AppVersion   = '1.0.4'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
 $UpdateBase   = 'https://raw.githubusercontent.com/kanoan7643/bigscreen-scheduler/main'
 $Prefix       = 'Bigscreen播片_'
 $AppDir       = Join-Path $env:LOCALAPPDATA 'BigscreenScheduler'
@@ -994,6 +994,26 @@ $list.ShowItemToolTips = $true
 # 缺少必要程式：提醒並停用按鈕
 $missing = @()
 if (-not $BigscreenDir) { $missing += '● 找不到 Bigscreen：請先在 Steam 安裝 Bigscreen（免費）。' }
+if (-not $PotPlayer) {
+    # 最上面多一行紅字＋安裝按鈕（其他元件往下移）
+    $shift = 44
+    foreach ($c in @($form.Controls)) { $c.Top += $shift }
+    $form.Height += $shift
+    $potBar = New-Object System.Windows.Forms.Panel
+    $potBar.Location = New-Object System.Drawing.Point(0, 0)
+    $potBar.Size = New-Object System.Drawing.Size($form.ClientSize.Width, $shift)
+    $potBar.BackColor = [System.Drawing.Color]::FromArgb(255, 235, 235)
+    $lblPot = New-Object System.Windows.Forms.Label
+    $lblPot.Text = '⚠ 需要安裝 PotPlayer（免費影片播放器）才能播片'
+    $lblPot.ForeColor = [System.Drawing.Color]::FromArgb(190, 0, 0)
+    $lblPot.Location = New-Object System.Drawing.Point(15, 12); $lblPot.AutoSize = $true
+    $btnPot = New-Object System.Windows.Forms.Button
+    $btnPot.Text = '安裝 PotPlayer'
+    $btnPot.Location = New-Object System.Drawing.Point(470, 7); $btnPot.Size = New-Object System.Drawing.Size(140, 30)
+    $btnPot.Add_Click({ Invoke-PotPlayerInstall })
+    $potBar.Controls.Add($lblPot); $potBar.Controls.Add($btnPot)
+    $form.Controls.Add($potBar)
+}
 if ($missing.Count -gt 0 -or -not $PotPlayer) {
     $btnAdd.Enabled = $false; $btnTest.Enabled = $false; $btnEmergency.Enabled = $false
     $form.Add_Shown({
@@ -1019,16 +1039,32 @@ function Invoke-PotPlayerInstall {
         [System.Windows.Forms.MessageBox]::Show("這台電腦沒有自動安裝工具（winget），幫你打開官網，請下載安裝後重新打開這個程式。", '安裝 PotPlayer') | Out-Null
         Start-Process 'https://potplayer.tv/'; return
     }
+    # 不用 -Wait：Windows PowerShell 會連安裝程式另外開的程式（例如裝完自動開的 PotPlayer）一起等，會卡住
+    # 只等 winget 本身，畫面不凍結，最多等 10 分鐘；安裝視窗藏起來，進度顯示在紅字列
+    $t0 = Get-Date
+    $oldText = $lblPot.Text
+    $btnPot.Enabled = $false
+    $lblPot.Text = '正在安裝 PotPlayer，請稍候（約 1～3 分鐘）'
     $form.Cursor = 'WaitCursor'
+    $p = $null
     try {
-        $p = Start-Process $winget.Source -Wait -PassThru -ArgumentList 'install --id Daum.PotPlayer -e --source winget --accept-source-agreements --accept-package-agreements'
-    } finally { $form.Cursor = 'Default' }
+        $p = Start-Process $winget.Source -PassThru -WindowStyle Hidden -ArgumentList 'install --id Daum.PotPlayer -e --source winget --silent --disable-interactivity --accept-source-agreements --accept-package-agreements'
+        while (-not $p.HasExited -and ((Get-Date) - $t0).TotalMinutes -lt 10) {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 200
+        }
+    } catch { }
+    finally { $form.Cursor = 'Default'; $btnPot.Enabled = $true; $lblPot.Text = $oldText }
     if (Find-PotPlayer) {
+        # 安裝程式如果裝完自己打開 PotPlayer，幫忙關掉
+        Get-Process -Name PotPlayerMini64, PotPlayerMini -ErrorAction SilentlyContinue |
+            Where-Object { $_.StartTime -ge $t0 } | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch { } }
         [System.Windows.Forms.MessageBox]::Show('PotPlayer 安裝好了，程式會重新打開。', '安裝 PotPlayer') | Out-Null
         Start-Process $PsExe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
         $form.Close()
     } else {
-        $r = [System.Windows.Forms.MessageBox]::Show("自動安裝沒有成功（代碼 $($p.ExitCode)）。`n要打開 PotPlayer 官網自己下載安裝嗎？", '安裝 PotPlayer', 'YesNo', 'Warning')
+        $code = if ($p -and $p.HasExited) { "代碼 $($p.ExitCode)" } else { '等太久' }
+        $r = [System.Windows.Forms.MessageBox]::Show("自動安裝沒有成功（$code）。`n要打開 PotPlayer 官網自己下載安裝嗎？", '安裝 PotPlayer', 'YesNo', 'Warning')
         if ($r -eq 'Yes') { Start-Process 'https://potplayer.tv/' }
     }
 }
