@@ -52,7 +52,7 @@ $BigscreenDir = Find-Bigscreen
 $PotPlayer    = Find-PotPlayer
 
 # ===== 設定 =====
-$AppVersion   = '1.0.2'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
+$AppVersion   = '1.0.3'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
 $UpdateBase   = 'https://raw.githubusercontent.com/kanoan7643/bigscreen-scheduler/main'
 $Prefix       = 'Bigscreen播片_'
 $AppDir       = Join-Path $env:LOCALAPPDATA 'BigscreenScheduler'
@@ -994,12 +994,43 @@ $list.ShowItemToolTips = $true
 # 缺少必要程式：提醒並停用按鈕
 $missing = @()
 if (-not $BigscreenDir) { $missing += '● 找不到 Bigscreen：請先在 Steam 安裝 Bigscreen（免費）。' }
-if (-not $PotPlayer)    { $missing += '● 找不到 PotPlayer：請先安裝 PotPlayer（免費影片播放器）。' }
-if ($missing.Count -gt 0) {
+if ($missing.Count -gt 0 -or -not $PotPlayer) {
     $btnAdd.Enabled = $false; $btnTest.Enabled = $false; $btnEmergency.Enabled = $false
     $form.Add_Shown({
-        [System.Windows.Forms.MessageBox]::Show(($missing -join "`n") + "`n`n安裝好之後重新打開這個程式。", '缺少必要程式', 'OK', 'Warning') | Out-Null
+        if ($missing.Count -gt 0) {
+            [System.Windows.Forms.MessageBox]::Show(($missing -join "`n") + "`n`n安裝好之後重新打開這個程式。", '缺少必要程式', 'OK', 'Warning') | Out-Null
+        }
+        if (-not $PotPlayer) { Invoke-PotPlayerInstall }
     })
+}
+
+# 找不到 PotPlayer：用 Windows 內建的 winget 從微軟官方軟體庫安裝；沒有 winget 就開官網
+function Invoke-PotPlayerInstall {
+    $ans = [System.Windows.Forms.MessageBox]::Show(
+        "找不到 PotPlayer（免費影片播放器，播片要用）。`n`n" +
+        "【是】自動安裝（從微軟官方軟體庫下載，可能會跳出「是否允許變更」，請按是）`n" +
+        "【否】打開 PotPlayer 官網，自己下載安裝`n" +
+        "【取消】先不要",
+        '安裝 PotPlayer', 'YesNoCancel', 'Question')
+    if ($ans -eq 'No') { Start-Process 'https://potplayer.tv/'; return }
+    if ($ans -ne 'Yes') { return }
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        [System.Windows.Forms.MessageBox]::Show("這台電腦沒有自動安裝工具（winget），幫你打開官網，請下載安裝後重新打開這個程式。", '安裝 PotPlayer') | Out-Null
+        Start-Process 'https://potplayer.tv/'; return
+    }
+    $form.Cursor = 'WaitCursor'
+    try {
+        $p = Start-Process $winget.Source -Wait -PassThru -ArgumentList 'install --id Daum.PotPlayer -e --source winget --accept-source-agreements --accept-package-agreements'
+    } finally { $form.Cursor = 'Default' }
+    if (Find-PotPlayer) {
+        [System.Windows.Forms.MessageBox]::Show('PotPlayer 安裝好了，程式會重新打開。', '安裝 PotPlayer') | Out-Null
+        Start-Process $PsExe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+        $form.Close()
+    } else {
+        $r = [System.Windows.Forms.MessageBox]::Show("自動安裝沒有成功（代碼 $($p.ExitCode)）。`n要打開 PotPlayer 官網自己下載安裝嗎？", '安裝 PotPlayer', 'YesNo', 'Warning')
+        if ($r -eq 'Yes') { Start-Process 'https://potplayer.tv/' }
+    }
 }
 
 # ===== 檢查更新（打開程式時，連不上就略過）=====
