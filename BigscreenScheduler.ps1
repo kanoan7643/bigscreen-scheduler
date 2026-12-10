@@ -1,5 +1,15 @@
 ﻿# Bigscreen 排程播片小程式
 param([switch]$InstallOnly)
+# Windows 11 的新終端機會留一個 PowerShell 黑窗（不理 -WindowStyle Hidden）
+# 不是透過 conhost --headless 啟動的（舊的 bat、舊捷徑、右鍵執行）：用無視窗方式重開自己，這個結束
+if (-not $InstallOnly) {
+    $parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+    if ((Get-Process -Id $parentId -ErrorAction SilentlyContinue).Name -ne 'conhost') {
+        $rest = [Environment]::CommandLine -replace '^\s*("[^"]*"|\S+)\s*', ''
+        Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -ArgumentList ('--headless "' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" ' + $rest)
+        exit
+    }
+}
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
@@ -52,7 +62,7 @@ $BigscreenDir = Find-Bigscreen
 $PotPlayer    = Find-PotPlayer
 
 # ===== 設定 =====
-$AppVersion   = '1.0.4'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
+$AppVersion   = '1.0.5'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
 $UpdateBase   = 'https://raw.githubusercontent.com/kanoan7643/bigscreen-scheduler/main'
 $Prefix       = 'Bigscreen播片_'
 $AppDir       = Join-Path $env:LOCALAPPDATA 'BigscreenScheduler'
@@ -61,6 +71,13 @@ $LastDirFile  = Join-Path $AppDir 'lastdir.txt'
 $StateFile    = Join-Path $AppDir 'now.json'   # 播放中的片單和進度（緊急重開用）
 # 一定要用完整路徑：排程執行時找不到單獨的 powershell.exe（會出現 0x80070002）
 $PsExe        = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+# Windows 11 的新終端機不理 -WindowStyle Hidden，會留一個 PowerShell 黑窗
+# 所以一律透過 conhost --headless 啟動：完全不開視窗，新舊終端機都一樣
+$Conhost      = Join-Path $env:SystemRoot 'System32\conhost.exe'
+$HeadPrefix   = "--headless `"$PsExe`" "
+function Start-HiddenPs([string]$psArgs) { Start-Process $Conhost -PassThru -ArgumentList ($HeadPrefix + $psArgs) }
+function New-HiddenAction([string]$psArgs) { New-ScheduledTaskAction -Execute $Conhost -Argument ($HeadPrefix + $psArgs) }
+function Get-PsArgs($action) { $action.Arguments -replace '^--headless "[^"]*"\s*', '' }   # 拿掉前綴，只留 PowerShell 參數
 # ================
 
 # 產生實際執行的腳本（排程到時間會跑這支）
@@ -73,6 +90,13 @@ $runnerCode = @'
 # -Restart：一開始先關掉 Bigscreen + SteamVR 重開（緊急重開用）；-SeekSec：第一部從第幾秒開始
 param([string]$Video, [int]$Wait = 20, [string]$StartTime = '', [int]$Lead = 0,
       [switch]$RestartBetween, [int]$CloseSec = 60, [switch]$Restart, [int]$SeekSec = 0)
+# 舊版排程（直接跑 powershell.exe）在 Windows 11 會留黑窗：用無視窗方式重開自己，這個結束
+$parentId = (Get-CimInstance Win32_Process -Filter "ProcessId=$PID").ParentProcessId
+if ((Get-Process -Id $parentId -ErrorAction SilentlyContinue).Name -ne 'conhost') {
+    $rest = [Environment]::CommandLine -replace '^\s*("[^"]*"|\S+)\s*', ''
+    Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -ArgumentList ('--headless "' + (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') + '" ' + $rest)
+    exit
+}
 $BigscreenDir = '__BSDIR__'
 $PotPlayer    = '__POT__'
 $potNames     = 'PotPlayerMini64','PotPlayerMini','PotPlayer64','PotPlayer'
@@ -413,7 +437,7 @@ function Watch-Playback($pot) {
 
 try {
     # 0. 背景啟動「把 SteamVR 視窗移到螢幕外」的小幫手
-    Start-Process (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'hide_steamvr.ps1') + '"')
+    Start-Process (Join-Path $env:SystemRoot 'System32\conhost.exe') -ArgumentList ('--headless "' + (Join-Path $PSHOME 'powershell.exe') + '" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + (Join-Path $PSScriptRoot 'hide_steamvr.ps1') + '"')
 
     # 開演時間（先算好，等上一場時跨過午夜也不會算錯）
     $target = Get-Date
@@ -565,8 +589,8 @@ $ShortcutPaths = @(
 function Set-AppShortcut([string]$lnk) {
     $sh = New-Object -ComObject WScript.Shell
     $sc = $sh.CreateShortcut($lnk)
-    $sc.TargetPath = $PsExe
-    $sc.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+    $sc.TargetPath = $Conhost
+    $sc.Arguments = $HeadPrefix + "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
     $sc.WorkingDirectory = $PSScriptRoot
     $sc.IconLocation = "$IconFile,0"
     $sc.WindowStyle = 7   # 最小化，避免閃一下黑色視窗
@@ -578,7 +602,7 @@ foreach ($lnk in $ShortcutPaths) {
     if (Test-Path -LiteralPath $lnk) {
         try {
             $cur = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
-            if ($cur.Arguments -notlike "*$PSCommandPath*" -or $cur.IconLocation -notlike "$IconFile*") { Set-AppShortcut $lnk }
+            if ($cur.Arguments -notlike "*$PSCommandPath*" -or $cur.IconLocation -notlike "$IconFile*" -or $cur.TargetPath -ne $Conhost) { Set-AppShortcut $lnk }
         } catch { }
     }
 }
@@ -777,7 +801,7 @@ function Update-List {
     foreach ($t in $tasks) {
         $info = $t | Get-ScheduledTaskInfo
         $daily = $t.Triggers[0].CimClass.CimClassName -eq 'MSFT_TaskDailyTrigger'
-        $argText = $t.Actions[0].Arguments
+        $argText = Get-PsArgs $t.Actions[0]
         $lead = 0
         if ($argText -match '-Lead (\d+)') { $lead = [int]$Matches[1] }
         $rbOn = $argText -match '-RestartBetween'
@@ -800,11 +824,11 @@ function Update-List {
 function Set-ItemRestart($item, [bool]$on) {
     try {
         $t = Get-ScheduledTask -TaskName $item.Tag -TaskPath '\' -ErrorAction Stop
-        $a = $t.Actions[0].Arguments -replace ' -RestartBetween', ''
+        $a = (Get-PsArgs $t.Actions[0]) -replace ' -RestartBetween', ''
         if ($a -notmatch '-CloseSec (\d+)') { $a += ' -CloseSec 60' }
         $cs = [int]([regex]::Match($a, '-CloseSec (\d+)').Groups[1].Value)
         if ($on) { $a = $a -replace ' -CloseSec', ' -RestartBetween -CloseSec' }
-        Set-ScheduledTask -TaskName $item.Tag -TaskPath '\' -Action (New-ScheduledTaskAction -Execute $PsExe -Argument $a) -ErrorAction Stop | Out-Null
+        Set-ScheduledTask -TaskName $item.Tag -TaskPath '\' -Action (New-HiddenAction $a) -ErrorAction Stop | Out-Null
         $item.SubItems[3].Tag = $on
         $item.SubItems[3].Text = Get-RestartText $on
         $list.Invalidate($item.SubItems[3].Bounds)
@@ -873,7 +897,7 @@ $btnAdd.Add_Click({
     try {
         $trigger = if ($daily) { New-ScheduledTaskTrigger -Daily -At $at } else { New-ScheduledTaskTrigger -Once -At $at }
         $args2 = Get-RunnerArgs $script:Videos $start.ToString('HH:mm') $lead $false ([int]$numClose.Value)
-        $action = New-ScheduledTaskAction -Execute $PsExe -Argument $args2
+        $action = New-HiddenAction $args2
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
         $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive
         $name = $Prefix + $start.ToString('yyyyMMdd_HHmm') + $(if ($daily) { '_每天' } else { '' })
@@ -891,7 +915,7 @@ $btnAdd.Add_Click({
 $btnTest.Add_Click({
     if (-not (Test-Videos)) { return }
     $startTime = (Get-Date).AddSeconds($WaitSec).ToString('HH:mm:ss')
-    Start-Process $PsExe -ArgumentList (Get-RunnerArgs $script:Videos $startTime 0 $false ([int]$numClose.Value))
+    Start-HiddenPs (Get-RunnerArgs $script:Videos $startTime 0 $false ([int]$numClose.Value)) | Out-Null
 })
 
 # 緊急重開：關掉 Bigscreen + SteamVR，重開後從剛剛的位置接著播
@@ -923,7 +947,7 @@ $btnEmergency.Add_Click({
 
     if ($runnerAlive) { Stop-Process -Id $s.Pid -Force -ErrorAction SilentlyContinue }
     [PM]::RestoreCursors()
-    Start-Process $PsExe -ArgumentList ((Get-RunnerArgs $videos '' 0 $rb $cs) + " -Restart -SeekSec $seek")
+    Start-HiddenPs ((Get-RunnerArgs $videos '' 0 $rb $cs) + " -Restart -SeekSec $seek") | Out-Null
 })
 
 # 布幕文字設定（開房倒數、關房倒數上方那行字），附小預覽
@@ -988,6 +1012,11 @@ $btnDel.Add_Click({
     Update-List
 })
 
+# 舊版建立的排程（直接跑 powershell.exe）改成不開視窗的方式
+Get-ScheduledTask -TaskPath '\' -ErrorAction SilentlyContinue | Where-Object { $_.TaskName -like "$Prefix*" -and $_.Actions[0].Execute -ne $Conhost } | ForEach-Object {
+    try { Set-ScheduledTask -TaskName $_.TaskName -TaskPath '\' -Action (New-HiddenAction (Get-PsArgs $_.Actions[0])) -ErrorAction Stop | Out-Null } catch { }
+}
+
 Update-List
 $list.ShowItemToolTips = $true
 
@@ -1048,7 +1077,7 @@ function Invoke-PotPlayerInstall {
     $form.Cursor = 'WaitCursor'
     $p = $null
     try {
-        $p = Start-Process $winget.Source -PassThru -WindowStyle Hidden -ArgumentList 'install --id Daum.PotPlayer -e --source winget --silent --disable-interactivity --accept-source-agreements --accept-package-agreements'
+        $p = Start-Process $Conhost -PassThru -ArgumentList ("--headless `"$($winget.Source)`" " + 'install --id Daum.PotPlayer -e --source winget --silent --disable-interactivity --accept-source-agreements --accept-package-agreements')
         while (-not $p.HasExited -and ((Get-Date) - $t0).TotalMinutes -lt 10) {
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 200
@@ -1060,10 +1089,10 @@ function Invoke-PotPlayerInstall {
         Get-Process -Name PotPlayerMini64, PotPlayerMini -ErrorAction SilentlyContinue |
             Where-Object { $_.StartTime -ge $t0 } | ForEach-Object { try { $_.CloseMainWindow() | Out-Null } catch { } }
         [System.Windows.Forms.MessageBox]::Show('PotPlayer 安裝好了，程式會重新打開。', '安裝 PotPlayer') | Out-Null
-        Start-Process $PsExe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+        Start-HiddenPs "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`"" | Out-Null
         $form.Close()
     } else {
-        $code = if ($p -and $p.HasExited) { "代碼 $($p.ExitCode)" } else { '等太久' }
+        $code = if ($p -and $p.HasExited) { '裝完還是找不到' } else { '等太久' }
         $r = [System.Windows.Forms.MessageBox]::Show("自動安裝沒有成功（$code）。`n要打開 PotPlayer 官網自己下載安裝嗎？", '安裝 PotPlayer', 'YesNo', 'Warning')
         if ($r -eq 'Yes') { Start-Process 'https://potplayer.tv/' }
     }
@@ -1096,7 +1125,7 @@ function Invoke-UpdateCheck {
         Copy-Item -LiteralPath $PSCommandPath -Destination ($PSCommandPath + '.bak') -Force   # 留一份舊版
         Copy-Item -LiteralPath $tmp -Destination $PSCommandPath -Force
         Remove-Item -LiteralPath $tmp -ErrorAction SilentlyContinue
-        Start-Process $PsExe -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`""
+        Start-HiddenPs "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`"" | Out-Null
         $form.Close()
     } catch { }   # 沒網路、GitHub 連不上：照常使用
 }
