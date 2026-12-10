@@ -62,7 +62,7 @@ $BigscreenDir = Find-Bigscreen
 $PotPlayer    = Find-PotPlayer
 
 # ===== 設定 =====
-$AppVersion   = '1.0.5'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
+$AppVersion   = '1.0.6'   # 版本號 1.0.X；發佈新版時改這裡，也要改 GitHub 上的 version.txt
 $UpdateBase   = 'https://raw.githubusercontent.com/kanoan7643/bigscreen-scheduler/main'
 $Prefix       = 'Bigscreen播片_'
 $AppDir       = Join-Path $env:LOCALAPPDATA 'BigscreenScheduler'
@@ -582,7 +582,6 @@ try { Save-AppIcon $IconFile } catch { }
 
 # ===== 桌面 / 開始功能表捷徑（有圖示，不用再點 bat）=====
 $ShortcutName = 'Bigscreen 排程播片.lnk'
-$ShortcutAsked = Join-Path $AppDir 'shortcut_asked.txt'
 $ShortcutPaths = @(
     (Join-Path ([Environment]::GetFolderPath('Desktop')) $ShortcutName),
     (Join-Path ([Environment]::GetFolderPath('Programs')) $ShortcutName))
@@ -604,16 +603,6 @@ foreach ($lnk in $ShortcutPaths) {
             $cur = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
             if ($cur.Arguments -notlike "*$PSCommandPath*" -or $cur.IconLocation -notlike "$IconFile*" -or $cur.TargetPath -ne $Conhost) { Set-AppShortcut $lnk }
         } catch { }
-    }
-}
-function Invoke-ShortcutOffer {
-    if (Test-Path -LiteralPath $ShortcutAsked) { return }
-    if (Test-Path -LiteralPath $ShortcutPaths[0]) { return }
-    Set-Content -LiteralPath $ShortcutAsked -Value 'asked' -Encoding UTF8
-    $ask = [System.Windows.Forms.MessageBox]::Show("要在桌面和開始功能表建立「Bigscreen 排程播片」捷徑嗎？`n（有程式圖示，之後點它打開就好，不用再點 bat）", '建立捷徑', 'YesNo', 'Question')
-    if ($ask -ne 'Yes') { return }
-    try { foreach ($lnk in $ShortcutPaths) { Set-AppShortcut $lnk } } catch {
-        [System.Windows.Forms.MessageBox]::Show("建立捷徑失敗：$($_.Exception.Message)", '建立捷徑') | Out-Null
     }
 }
 $potNames = 'PotPlayerMini64','PotPlayerMini','PotPlayer64','PotPlayer'
@@ -1023,15 +1012,57 @@ $list.ShowItemToolTips = $true
 # 缺少必要程式：提醒並停用按鈕
 $missing = @()
 if (-not $BigscreenDir) { $missing += '● 找不到 Bigscreen：請先在 Steam 安裝 Bigscreen（免費）。' }
+# 視窗最上面的提示列：新增時其他元件往下移，拿掉時往上移回來
+$BarH = 44
+function New-TopBar([System.Drawing.Color]$color) {
+    foreach ($c in @($form.Controls)) { $c.Top += $BarH }
+    $form.Height += $BarH
+    $bar = New-Object System.Windows.Forms.Panel
+    $bar.Location = New-Object System.Drawing.Point(0, 0)
+    $bar.Size = New-Object System.Drawing.Size($form.ClientSize.Width, $BarH)
+    $bar.BackColor = $color
+    $form.Controls.Add($bar)
+    $bar
+}
+function Remove-TopBar($bar) {
+    $y = $bar.Top
+    $form.Controls.Remove($bar); $bar.Dispose()
+    foreach ($c in @($form.Controls)) { if ($c.Top -gt $y) { $c.Top -= $BarH } }
+    $form.Height -= $BarH
+}
+
+# 桌面還沒有捷徑：提示列（按「不用了」以後就不再出現）
+$ShortcutNo = Join-Path $AppDir 'shortcut_no.txt'
+if (-not (Test-Path -LiteralPath $ShortcutPaths[0]) -and -not (Test-Path -LiteralPath $ShortcutNo)) {
+    $scBar = New-TopBar ([System.Drawing.Color]::FromArgb(225, 238, 252))
+    $lblSc = New-Object System.Windows.Forms.Label
+    $lblSc.Text = '在桌面建立捷徑，之後點圖示就能打開'
+    $lblSc.ForeColor = [System.Drawing.Color]::FromArgb(20, 70, 140)
+    $lblSc.Location = New-Object System.Drawing.Point(15, 12); $lblSc.AutoSize = $true
+    $btnSc = New-Object System.Windows.Forms.Button
+    $btnSc.Text = '建立捷徑'
+    $btnSc.Location = New-Object System.Drawing.Point(410, 7); $btnSc.Size = New-Object System.Drawing.Size(100, 30)
+    $btnSc.Add_Click({
+        try {
+            foreach ($lnk in $ShortcutPaths) { Set-AppShortcut $lnk }
+            Remove-TopBar $scBar
+        } catch {
+            [System.Windows.Forms.MessageBox]::Show("建立捷徑失敗：$($_.Exception.Message)", '建立捷徑') | Out-Null
+        }
+    })
+    $btnScNo = New-Object System.Windows.Forms.Button
+    $btnScNo.Text = '不用了'
+    $btnScNo.Location = New-Object System.Drawing.Point(520, 7); $btnScNo.Size = New-Object System.Drawing.Size(90, 30)
+    $btnScNo.Add_Click({
+        Set-Content -LiteralPath $ShortcutNo -Value 'no' -Encoding UTF8
+        Remove-TopBar $scBar
+    })
+    $scBar.Controls.Add($lblSc); $scBar.Controls.Add($btnSc); $scBar.Controls.Add($btnScNo)
+}
+
 if (-not $PotPlayer) {
-    # 最上面多一行紅字＋安裝按鈕（其他元件往下移）
-    $shift = 44
-    foreach ($c in @($form.Controls)) { $c.Top += $shift }
-    $form.Height += $shift
-    $potBar = New-Object System.Windows.Forms.Panel
-    $potBar.Location = New-Object System.Drawing.Point(0, 0)
-    $potBar.Size = New-Object System.Drawing.Size($form.ClientSize.Width, $shift)
-    $potBar.BackColor = [System.Drawing.Color]::FromArgb(255, 235, 235)
+    # 最上面多一行紅字＋安裝按鈕
+    $potBar = New-TopBar ([System.Drawing.Color]::FromArgb(255, 235, 235))
     $lblPot = New-Object System.Windows.Forms.Label
     $lblPot.Text = '⚠ 需要安裝 PotPlayer（免費影片播放器）才能播片'
     $lblPot.ForeColor = [System.Drawing.Color]::FromArgb(190, 0, 0)
@@ -1041,7 +1072,6 @@ if (-not $PotPlayer) {
     $btnPot.Location = New-Object System.Drawing.Point(470, 7); $btnPot.Size = New-Object System.Drawing.Size(140, 30)
     $btnPot.Add_Click({ Invoke-PotPlayerInstall })
     $potBar.Controls.Add($lblPot); $potBar.Controls.Add($btnPot)
-    $form.Controls.Add($potBar)
 }
 if ($missing.Count -gt 0 -or -not $PotPlayer) {
     $btnAdd.Enabled = $false; $btnTest.Enabled = $false; $btnEmergency.Enabled = $false
@@ -1129,6 +1159,6 @@ function Invoke-UpdateCheck {
         $form.Close()
     } catch { }   # 沒網路、GitHub 連不上：照常使用
 }
-$form.Add_Shown({ $form.Refresh(); Invoke-UpdateCheck; if ($form.Visible) { Invoke-ShortcutOffer } })
+$form.Add_Shown({ $form.Refresh(); Invoke-UpdateCheck })
 
 [void]$form.ShowDialog()

@@ -8,11 +8,16 @@
 2. **PotPlayer**（免費影片播放器）：官網 https://potplayer.tv/
    還沒裝的話，打開程式時也會提示，可以一鍵自動安裝
 
-不需要 VR 頭盔。
+平常開房、播片不需要 VR 頭盔（第一次設定 Bigscreen 房間建議用 VR）。
 
 ## 下載
 
-按上方綠色的 **Code** → **Download ZIP**，解壓縮後雙擊 `Bigscreen排程.bat`。
+**👉 [點這裡直接下載最新版](https://github.com/kanoan7643/bigscreen-scheduler/releases/latest/download/BigscreenScheduler.zip)**
+
+1. 對下載的 `BigscreenScheduler.zip` 按右鍵 →「全部解壓縮」（不要直接在壓縮檔裡面執行）
+2. 打開解壓縮出來的資料夾，雙擊 `Bigscreen排程.bat`
+3. 按程式上方的「建立捷徑」，以後從桌面圖示打開就好
+
 詳細用法請看 [使用說明.txt](使用說明.txt)。
 
 ## 更新
